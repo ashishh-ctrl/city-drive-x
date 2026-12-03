@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>City Drive X 2.0</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#101820;color:white;
+ font-family:Arial;text-align:center;
+}
+header{
+ padding:9px;background:#182b3a;
+ display:flex;justify-content:space-between;
+ align-items:center;
+}
+h2{margin:0;font-size:20px}
+#stats{font-size:13px;color:#aee8ff}
+canvas#game{
+ display:block;width:100%;max-width:1000px;
+ height:auto;margin:auto;background:#82c9ed;
+ touch-action:none;
+}
+#map{
+ position:absolute;right:12px;top:65px;
+ width:120px;height:120px;
+ border:2px solid white;border-radius:8px;
+ background:#333;
+}
+#screen{position:relative}
+.controls{
+ max-width:650px;margin:auto;padding:12px;
+ display:flex;justify-content:space-between;
+ align-items:center;gap:8px;
+}
+.group{display:flex;gap:7px}
+button{
+ width:58px;height:54px;border:0;
+ border-radius:12px;background:#eaa52e;
+ font-size:23px;font-weight:bold;
+ touch-action:none;
+}
+.cam button{background:#3487bb}
+#help{font-size:12px;color:#c6d4df;padding:5px}
+</style>
+</head>
+<body>
+
+<header>
+<h2>🚗 CITY DRIVE X 2.0</h2>
+<div id="stats">OPEN WORLD</div>
+</header>
+
+<div id="screen">
+<canvas id="game" width="900" height="520"></canvas>
+<canvas id="map" width="120" height="120"></canvas>
+</div>
+
+<div class="controls">
+ <div class="group">
+  <button id="left">⬅</button>
+  <button id="right">➡</button>
+ </div>
+ <div class="group">
+  <button id="up">⬆</button>
+  <button id="down">⬇</button>
+ </div>
+ <div class="group cam">
+  <button id="camleft">↶</button>
+  <button id="camright">↷</button>
+ </div>
+</div>
+
+<div id="help">
+PC: Arrow Keys / WASD | Q & E: Camera Rotation
+<br>Mobile: Touch Buttons | Camera Buttons
+</div>
+
+<script>
+const canvas=document.getElementById("game");
+const gl=canvas.getContext("webgl",{
+ antialias:false,alpha:false
+});
+
+if(!gl){
+ document.getElementById("stats").textContent=
+ "WebGL unavailable";
+ throw new Error("WebGL unavailable");
+}
+
+const vs=`
+attribute vec3 position;
+uniform mat4 mvp;
+void main(){
+ gl_Position=mvp*vec4(position,1.0);
+}`;
+
+const fs=`
+precision mediump float;
+uniform vec3 color;
+void main(){
+ gl_FragColor=vec4(color,1.0);
+}`;
+
+function makeShader(type,source){
+ let s=gl.createShader(type);
+ gl.shaderSource(s,source);
+ gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))
+  throw new Error(gl.getShaderInfoLog(s));
+ return s;
+}
+
+let program=gl.createProgram();
+gl.attachShader(program,makeShader(gl.VERTEX_SHADER,vs));
+gl.attachShader(program,makeShader(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(program);
+
+if(!gl.getProgramParameter(program,gl.LINK_STATUS))
+ throw new Error(gl.getProgramInfoLog(program));
+
+gl.useProgram(program);
+
+const vertices=[
+-1,-1,1, 1,-1,1, 1,1,1,
+-1,-1,1, 1,1,1, -1,1,1,
+
+1,-1,-1, -1,-1,-1, -1,1,-1,
+1,-1,-1, -1,1,-1, 1,1,-1,
+
+-1,-1,-1, -1,-1,1, -1,1,1,
+-1,-1,-1, -1,1,1, -1,1,-1,
+
+1,-1,1, 1,-1,-1, 1,1,-1,
+1,-1,1, 1,1,-1, 1,1,1,
+
+-1,1,1, 1,1,1, 1,1,-1,
+-1,1,1, 1,1,-1, -1,1,-1,
+
+-1,-1,-1, 1,-1,-1, 1,-1,1,
+-1,-1,-1, 1,-1,1, -1,-1,1
+];
+
+let buffer=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+gl.bufferData(gl.ARRAY_BUFFER,
+ new Float32Array(vertices),gl.STATIC_DRAW);
+
+let pos=gl.getAttribLocation(program,"position");
+gl.enableVertexAttribArray(pos);
+gl.vertexAttribPointer(pos,3,gl.FLOAT,false,0,0);
+
+let mvpLoc=gl.getUniformLocation(program,"mvp");
+let colorLoc=gl.getUniformLocation(program,"color");
+
+function multiply(a,b){
+ let o=new Float32Array(16);
+ for(let c=0;c<4;c++){
+  for(let r=0;r<4;r++){
+   o[c*4+r]=
+   a[r]*b[c*4]+
+   a[4+r]*b[c*4+1]+
+   a[8+r]*b[c*4+2]+
+   a[12+r]*b[c*4+3];
+  }
+ }
+ return o;
+}
+
+function perspective(f,a,n,f2){
+ let t=1/Math.tan(f/2),nf=1/(n-f2);
+ return new Float32Array([
+ t/a,0,0,0,
+ 0,t,0,0,
+ 0,0,(f2+n)*nf,-1,
+ 0,0,2*f2*n*nf,0
+ ]);
+}
+
+function norm(v){
+ let l=Math.hypot(...v)||1;
+ return v.map(x=>x/l);
+}
+function cross(a,b){
+ return [
+ a[1]*b[2]-a[2]*b[1],
+ a[2]*b[0]-a[0]*b[2],
+ a[0]*b[1]-a[1]*b[0]
+ ];
+}
+
+function viewMatrix(eye,target){
+ let z=norm([
+ eye[0]-target[0],
+ eye[1]-target[1],
+ eye[2]-target[2]
+ ]);
+ let x=norm(cross([0,1,0],z));
+ let y=cross(z,x);
+ return new Float32Array([
+ x[0],y[0],z[0],0,
+ x[1],y[1],z[1],0,
+ x[2],y[2],z[2],0,
+ -x[0]*eye[0]-x[1]*eye[1]-x[2]*eye[2],
+ -y[0]*eye[0]-y[1]*eye[1]-y[2]*eye[2],
+ -z[0]*eye[0]-z[1]*eye[1]-z[2]*eye[2],1
+ ]);
+}
+
+function modelMatrix(x,y,z,sx,sy,sz,a=0){
+ let c=Math.cos(a),s=Math.sin(a);
+ return new Float32Array([
+ c*sx,0,-s*sx,0,
+ 0,sy,0,0,
+ s*sz,0,c*sz,0,
+ x,y,z,1
+ ]);
+}
+
+let car={
+ x:0,z:0,angle:0,speed:0
+};
+
+let cameraOrbit=0;
+let cameraHeight=6;
+let keys={};
+let projection,view;
+
+function cube(x,y,z,sx,sy,sz,color,a=0){
+ let model=modelMatrix(x,y,z,sx,sy,sz,a);
+ let mvp=multiply(projection,multiply(view,model));
+ gl.uniformMatrix4fv(mvpLoc,false,mvp);
+ gl.uniform3fv(colorLoc,color);
+ gl.drawArrays(gl.TRIANGLES,0,36);
+}
+
+// Controls
+function bind(id,k){
+ let b=document.getElementById(id);
+ b.addEventListener("pointerdown",e=>{
+  keys[k]=true;
+  e.preventDefault();
+ });
+ ["pointerup","pointerleave","pointercancel"].forEach(ev=>{
+  b.addEventListener(ev,()=>keys[k]=false);
+ });
+}
+
+bind("left","left");
+bind("right","right");
+bind("up","up");
+bind("down","down");
+bind("camleft","camleft");
+bind("camright","camright");
+
+document.addEventListener("keydown",e=>{
+ let k=e.key.toLowerCase();
+ if(k==="arrowup"||k==="w")keys.up=true;
+ if(k==="arrowdown"||k==="s")keys.down=true;
+ if(k==="arrowleft"||k==="a")keys.left=true;
+ if(k==="arrowright"||k==="d")keys.right=true;
+ if(k==="q")keys.camleft=true;
+ if(k==="e")keys.camright=true;
+ if(k.startsWith("arrow"))e.preventDefault();
+});
+
+document.addEventListener("keyup",e=>{
+ let k=e.key.toLowerCase();
+ if(k==="arrowup"||k==="w")keys.up=false;
+ if(k==="arrowdown"||k==="s")keys.down=false;
+ if(k==="arrowleft"||k==="a")keys.left=false;
+ if(k==="arrowright"||k==="d")keys.right=false;
+ if(k==="q")keys.camleft=false;
+ if(k==="e")keys.camright=false;
+});
+
+function hash(a,b){
+ let n=Math.sin(a*127.1+b*311.7)*43758.5453;
+ return n-Math.floor(n);
+}
+
+// CITY GENERATION
+function drawCity(){
+ let gx=Math.floor(car.x/32);
+ let gz=Math.floor(car.z/32);
+
+ // Ground
+ cube(car.x,-0.48,car.z,180,0.4,180,
+ [0.24,0.48,0.20]);
+
+ // Roads in both directions
+ for(let i=gx-5;i<=gx+5;i++){
+  let x=i*32;
+  cube(x,-0.04,car.z,5.5,0.06,180,
+   [0.20,0.21,0.23]);
+  cube(x-6,-0.01,car.z,0.5,0.1,180,
+   [0.58,0.57,0.51]);
+  cube(x+6,-0.01,car.z,0.5,0.1,180,
+   [0.58,0.57,0.51]);
+ }
+
+ for(let j=gz-5;j<=gz+5;j++){
+  let z=j*32;
+  cube(car.x,-0.04,z,180,0.06,5.5,
+   [0.20,0.21,0.23]);
+  cube(car.x,-0.01,z+6,180,0.1,0.5,
+   [0.58,0.57,0.51]);
+ }
+
+ // Road lane markings
+ for(let i=gx-5;i<=gx+5;i++){
+  for(let z=-5;z<=5;z++){
+   cube(i*32,0.035,car.z+z*16,
+    0.12,0.02,3,[0.9,0.85,0.58]);
+  }
+ }
+ for(let j=gz-5;j<=gz+5;j++){
+  for(let x=-5;x<=5;x++){
+   cube(car.x+x*16,0.035,j*32,
+    3,0.02,0.12,[0.9,0.85,0.58]);
+  }
+ }
+
+ // Buildings and trees
+ for(let i=gx-4;i<=gx+4;i++){
+  for(let j=gz-4;j<=gz+4;j++){
+   for(let sx of [-1,1]){
+    for(let sz of [-1,1]){
+     let bx=i*32+sx*11;
+     let bz=j*32+sz*11;
+     let r=hash(i*2+sx,j*2+sz);
+     let h=5+r*12;
+     let colors=[
+      [0.68,0.53,0.39],
+      [0.48,0.60,0.70],
+      [0.72,0.70,0.57],
+      [0.53,0.55,0.63],
+      [0.67,0.48,0.44]
+     ];
+     let color=colors[Math.floor(r*colors.length)];
+
+     cube(bx,h/2,bz,4.5,h/2,4.5,color);
+
+     // Roof
+     cube(bx,h+0.08,bz,4.7,0.12,4.7,
+      [0.29,0.31,0.34]);
+
+     // Windows
+     for(let wy=2;wy<h-1;wy+=2.5){
+      cube(bx-sx*4.53,wy,bz,0.06,0.4,0.8,
+       [0.25,0.68,0.83]);
+      cube(bx,wy,bz-sz*4.53,0.8,0.4,0.06,
+       [0.25,0.68,0.83]);
+     }
+
+     // Trees
+     let tx=i*32+sx*6.8;
+     let tz=j*32+sz*6.8;
+     cube(tx,0.9,tz,0.18,0.9,0.18,
+      [0.35,0.20,0.08]);
+     cube(tx,2.2,tz,1.1,1.1,1.1,
+      [0.08,0.40,0.12]);
+    }
+   }
+  }
+ }
+}
+
+// Car drawing
+function drawCar(x,z,angle,color,scale=1){
+ function part(lx,ly,lz,sx,sy,sz,col){
+  let c=Math.cos(angle),s=Math.sin(angle);
+  let px=x+lx*c+lz*s;
+  let pz=z-lx*s+lz*c;
+  cube(px,ly*scale,pz,
+   sx*scale,sy*scale,sz*scale,col,angle);
+ }
+
+ // Body
+ part(0,0.65,0,0.95,0.32,1.7,color);
+ // Roof
+ part(0,1.1,0.2,0.7,0.35,0.8,
+  [0.12,0.28,0.39]);
+ // Windows
+ part(0,1.13,-0.48,0.65,0.22,0.05,
+  [0.35,0.75,0.90]);
+ part(0,1.13,0.85,0.65,0.22,0.06,
+  [0.35,0.75,0.90]);
+
+ // Wheels
+ for(let wx of [-0.9,0.9]){
+  for(let wz of [-1,1]){
+   part(wx,0.35,wz,0.17,0.34,0.38,
+    [0.035,0.035,0.04]);
+  }
+ }
+
+ // Lights
+ part(-0.65,0.65,1.72,0.2,0.12,0.04,
+  [1,0.9,0.5]);
+ part(0.65,0.65,1.72,0.2,0.12,0.04,
+  [1,0.9,0.5]);
+}
+
+// Traffic
+function drawTraffic(){
+ let t=performance.now()/1000;
+ let gx=Math.floor(car.x/32);
+ for(let i=gx-2;i<=gx+2;i++){
+  for(let n=0;n<2;n++){
+   let x=i*32+(n===0?-2:2);
+   let z=car.z+((t*9+i*27+n*55)%150)-75;
+   drawCar(x,z,n===0?0:Math.PI,
+    n===0?[0.1,0.3,0.85]:[0.9,0.65,0.05],0.78);
+  }
+ }
+}
+
+// Mini map
+function drawMap(){
+ const m=document.getElementById("map");
+ const c=m.getContext("2d");
+ c.clearRect(0,0,120,120);
+ c.fillStyle="#31583b";
+ c.fillRect(0,0,120,120);
+ c.fillStyle="#62676c";
+ for(let x=0;x<120;x+=32){
+  c.fillRect(x-4,0,9,120);
+  c.fillRect(0,x-4,120,9);
+ }
+ c.fillStyle="#b6b1a0";
+ for(let x=0;x<120;x+=32){
+  for(let y=0;y<120;y+=32){
+   c.fillRect(x+8,y+8,14,14);
+  }
+ }
+ c.fillStyle="#ff3333";
+ c.beginPath();
+ c.arc(60,60,5,0,Math.PI*2);
+ c.fill();
+}
+
+// Update car and camera
+function update(){
+ if(keys.up)car.speed=Math.min(car.speed+0.008,0.32);
+ else if(keys.down)car.speed=Math.max(car.speed-0.012,-0.14);
+ else car.speed*=0.985;
+
+ if(Math.abs(car.speed)>0.003){
+  if(keys.left)car.angle+=0.027;
+  if(keys.right)car.angle-=0.027;
+ }
+
+ car.x+=Math.sin(car.angle)*car.speed;
+ car.z-=Math.cos(car.angle)*car.speed;
+
+ if(keys.camleft)cameraOrbit+=0.025;
+ if(keys.camright)cameraOrbit-=0.025;
+
+ let a=car.angle+cameraOrbit;
+ let tx=car.x-Math.sin(a)*11;
+ let tz=car.z+Math.cos(a)*11;
+
+ camera.x+=(tx-camera.x)*0.09;
+ camera.z+=(tz-camera.z)*0.09;
+}
+
+// Render
+function render(){
+ update();
+
+ gl.viewport(0,0,canvas.width,canvas.height);
+ gl.clearColor(0.48,0.76,0.95,1);
+ gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.enable(gl.DEPTH_TEST);
+
+ projection=perspective(
+ Math.PI/3,canvas.width/canvas.height,0.1,260
+ );
+
+ view=viewMatrix(
+ [camera.x,cameraHeight,camera.z],
+ [car.x,0.8,car.z]
+ );
+
+ drawCity();
+ drawTraffic();
+ drawCar(car.x,car.z,car.angle,[0.88,0.035,0.07]);
+
+ document.getElementById("stats").textContent=
+ "SPEED "+Math.round(Math.abs(car.speed)*200)+
+ " KM/H";
+
+ drawMap();
+ requestAnimationFrame(render);
+}
+
+render();
+</script>
+</body>
+</html>
